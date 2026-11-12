@@ -951,10 +951,15 @@ async def morning_digest_job(context: ContextTypes.DEFAULT_TYPE):
 
 async def startup_digest_job(context: ContextTypes.DEFAULT_TYPE):
     """ตอนเปิดบอท (หน่วง 300 วิ ให้ startup catch-up + news poll รอบแรกจบก่อน):
-    ถ้าวันนี้ยังไม่ได้ส่งสรุปงบเช้า และยังไม่สายเกิน 16:30 → ส่งเลย
-    (รองรับกรณีผู้ใช้เปิดคอมสาย ~09:30 เกินเวลา job 08:55 ไปแล้ว)"""
+    ถ้าวันนี้ยังไม่ได้ส่งสรุปงบเช้า เลยเวลา job 08:55 แล้ว และยังไม่สายเกิน 16:30 → ส่งเลย
+    (รองรับกรณีผู้ใช้เปิดคอมสาย ~09:30 เกินเวลา job 08:55 ไปแล้ว)
+
+    ก่อน 08:55 ไม่ส่ง — ปล่อยให้ job ตามเวลาทำ: ส่งตอนบูตเช้า (07:00) จะเขียน last_sent
+    ให้ job 08:55 ข้าม แล้วบริษัทที่แจ้งงบช่วงเช้าหลังจากนั้นตกทั้งสรุปวันนี้และพรุ่งนี้
+    (window เริ่ม 09:00) — เงื่อนไขอยู่นอก _run_guarded เพื่อไม่ให้จด _done ทั้งที่ยังไม่ได้ทำ"""
     now = datetime.datetime.now(ZoneInfo("Asia/Bangkok"))
-    if now.time() >= datetime.time(16, 30):
+    if not (datetime.time(DIGEST_HOUR, DIGEST_MINUTE)
+            <= now.time() < datetime.time(16, 30)):
         return
     await _run_guarded(context, "digest", "สรุปงบเช้า",
                        lambda: _run_morning_digest(context, "startup morning digest"))
@@ -2846,7 +2851,9 @@ def main():
     app.job_queue.run_repeating(catchup_job, interval=CATCHUP_INTERVAL, first=CATCHUP_FIRST)
     # ย้าย watchlist.json format เดิม (list) → per-user dict ให้เจ้าของ (ครั้งเดียว)
     stock_core.migrate_legacy_watchlist(_load_chat_ids())
-    app.run_polling(drop_pending_updates=True)
+    # bootstrap_retries=-1: บูตตอนเน็ตยังไม่มา (เครื่องเพิ่งเปิด) ให้ลองต่อจนติด — ค่าเริ่มต้น 0
+    # คือล้มครั้งแรกแล้ว process ตาย ทิ้ง ERROR ใน log ให้ "สถานะ" ฟ้องทั้งวันทั้งที่บอทปกติ
+    app.run_polling(drop_pending_updates=True, bootstrap_retries=-1)
 
 
 if __name__ == "__main__":
