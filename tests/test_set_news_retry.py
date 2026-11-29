@@ -28,7 +28,8 @@ class _Recorder:
         self.results = list(results)
         self.calls = []
 
-    def __call__(self, days_back, timeout_s):
+    def __call__(self, days_back, timeout_s, **kw):
+        # kw: รอบลองซ้ำหลัง "รอไม่ทัน" ส่ง response_timeout_s มาด้วย (ดู test_set_news_peak_day)
         self.calls.append((days_back, timeout_s))
         r = self.results.pop(0)
         if isinstance(r, BaseException):

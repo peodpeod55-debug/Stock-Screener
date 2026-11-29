@@ -655,8 +655,9 @@ async def news_monitor_job(context: ContextTypes.DEFAULT_TYPE):
     # อุดช่องที่ขาด: ถ้าดึงไม่สำเร็จมานาน (เว็บล่ม/เน็ตหลุดข้ามวัน) ให้ดึง
     # ย้อนคลุมช่วงที่หายไปด้วย ไม่ใช่แค่วันเดียว — สแกนโหมดข่าวแจ้งงบ
     # พึ่งความครบของ filings_log.csv จึงห้ามมีรูช่วงที่บอทเปิดอยู่
-    age_h = set_news.news_data_age_hours() or 0
-    days_back = min(7, max(1, int(age_h // 24) + 1))
+    # วันนี้ดึงสำเร็จไปแล้ว = ดึงเฉพาะข่าววันนี้ (0) — เดิมดึง "เมื่อวาน+วันนี้" ทุกรอบ วันพีคส่งงบ
+    # ติดกันรายการยาวจน API ตอบไม่ทัน (ล้ม 13 รอบ ค่ำ 12–13 พ.ย. 2026)
+    days_back = set_news.poll_days_back()
     try:
         hits = await asyncio.to_thread(
             set_news.check_new_earnings_news, 14, days_back)

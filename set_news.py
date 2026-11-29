@@ -13,6 +13,7 @@
 """
 import os
 import re
+import sys
 import csv
 import json
 import logging
@@ -36,6 +37,11 @@ PER_PAGE = 3000  # วันพีคฤดูงบ บริษัทแจ้
 
 RESPONSE_TIMEOUT_S = 45  # รอ API ของหน้าเว็บตอบนานสุด (เดิม 90 วิ — ล่มทีนึงเผาเวลาเปล่า)
 FETCH_RETRIES = 1        # โดนบล็อก/กันบอท/รอไม่ทัน → เปิด context ใหม่ลองอีกครั้งเดียว
+# รอบลองซ้ำหลัง "รอคำตอบไม่ทัน" (ไม่มีใบถูกปฏิเสธ = เว็บช้า ไม่ใช่โดนกัน) รอนานขึ้น:
+# เวลาตอบของ API โตตามจำนวนข่าว (~7 วิ + ~25 ms/ข่าว จาก log ก.ย.–พ.ย. 2026) — วันพีคส่งงบ
+# ~1,450 ข่าวขึ้นไปชน 45 วิพอดี (ล้ม 13 รอบ ค่ำ 12–13 พ.ย. 2026) · โดนบล็อก/เจอหน้ากันบอท
+# ยังใช้ 45 วิเท่าเดิม (รอนานขึ้นมีแต่เผาเวลา — incident 1 ก.ย.)
+RETRY_RESPONSE_TIMEOUT_S = 90
 
 # เปิดเบราว์เซอร์ทีละตัวพอ (job อัตโนมัติ + คำสั่งมือถือเรียกพร้อมกันได้)
 _FETCH_LOCK = threading.Lock()
@@ -93,18 +99,28 @@ def _timeout_reason(bad, exc):
     return SetNewsBlocked(bad[0]) if bad else exc
 
 
-def _fetch_once(days_back: int, timeout_s: int):
+def _date_range(days_back: int, end=None, today=None):
+    """ช่วงวันที่ของคำขอ (fromDate, toDate) รูป dd/mm/yyyy — ย้อน days_back วันจาก end
+
+    end=None = วันนี้ (poll ปกติ) · days_back=0 = วันเดียว · end ระบุ = ดึงวันในอดีต (backfill_f45)
+    """
+    end = end or today or datetime.datetime.now(_BKK).date()
+    frm = end - datetime.timedelta(days=days_back)
+    return frm.strftime("%d/%m/%Y"), end.strftime("%d/%m/%Y")
+
+
+def _fetch_once(days_back: int, timeout_s: int,
+                response_timeout_s: int = RESPONSE_TIMEOUT_S, end=None):
     """ดึงหนึ่งครั้ง (เบราว์เซอร์/context/หน้า ชุดเดียว) — ตัวห่อข้างล่างจัดการ retry
 
     โยน SetNewsBlocked / SetNewsChallenged ทันทีที่รู้ผล ไม่รอ expect_response
     จนหมดเวลา (incident 1 ก.ย.: ล้ม 16 รอบ รอบละ 90 วิ เพราะรอคำตอบที่ไม่มีวันมา)
+    response_timeout_s = รอคำตอบ API นานสุด · end = วันสุดท้ายของช่วง (None = วันนี้)
     """
     import urllib.parse as up
     from playwright.sync_api import sync_playwright
 
-    today = datetime.datetime.now(_BKK).date()
-    frm = (today - datetime.timedelta(days=days_back)).strftime("%d/%m/%Y")
-    to = today.strftime("%d/%m/%Y")
+    frm, to = _date_range(days_back, end)
 
     # API ของ SET ต้องมี header พิเศษที่ SPA แนบมา (ยิง fetch เองโดน 401)
     # → ดักคำขอของหน้าเว็บเองแล้วสลับช่วงวันที่/จำนวนต่อหน้าเป็นของเรา
@@ -153,7 +169,7 @@ def _fetch_once(days_back: int, timeout_s: int):
                         lambda r: _API_PATH in r.url
                         and "sourceId=company" in r.url
                         and r.status == 200,
-                        timeout=RESPONSE_TIMEOUT_S * 1000,
+                        timeout=response_timeout_s * 1000,
                     ) as resp_info:
                         page.goto(NEWS_PAGE, wait_until="domcontentloaded",
                                   timeout=timeout_s * 1000)
@@ -204,7 +220,7 @@ def _fetch_once(days_back: int, timeout_s: int):
 
 
 def fetch_company_news(days_back: int = 1, timeout_s: int = RESPONSE_TIMEOUT_S, *,
-                       _fetch=_fetch_once):
+                       end=None, _fetch=_fetch_once):
     """คืน list ข่าวบริษัท [{id, datetime, symbol, headline, url}]
     ตั้งแต่ days_back วันก่อนจนถึงวันนี้ (เรียงใหม่ → เก่า)
 
@@ -214,17 +230,22 @@ def fetch_company_news(days_back: int = 1, timeout_s: int = RESPONSE_TIMEOUT_S, 
     โดนบล็อก/เจอหน้ากันบอท/รอคำตอบไม่ทัน = อาการที่ "เปิด context ใหม่แล้วอาจผ่าน"
     → ลองใหม่อีก FETCH_RETRIES ครั้งด้วยเบราว์เซอร์ชุดใหม่ · อาการอื่น (เช่น เว็บ
     เปลี่ยนโครงสร้าง) ลองซ้ำก็ล้มเหมือนเดิม จึงโยนออกไปทันที
-    timeout_s คุมเฉพาะ goto (เปิดหน้า) — ส่วนการรอคำตอบ API ตรึงที่ RESPONSE_TIMEOUT_S เสมอ
+    timeout_s คุมเฉพาะ goto (เปิดหน้า) — ส่วนการรอคำตอบ API ใช้ RESPONSE_TIMEOUT_S และรอบลองซ้ำ
+    หลัง "รอไม่ทัน" (เว็บช้า ไม่ใช่โดนกัน) ใช้ RETRY_RESPONSE_TIMEOUT_S
     (ต่างจาก fetch_news_details ที่ timeout_s คุมทั้งสองอย่าง)
+    end = วันสุดท้ายของช่วง (None = วันนี้) — ดึงวันในอดีตทีละวันได้ด้วย days_back=0
     (_fetch = ทางฉีดตัวดึงปลอมในเทสต์ — จะได้ไม่ต้องมี Playwright)
     """
     last_err = None
+    extra = {} if end is None else {"end": end}
     for attempt in range(1, FETCH_RETRIES + 2):
         t0 = time.monotonic()
         try:
-            out = _fetch(days_back, timeout_s)
+            out = _fetch(days_back, timeout_s, **extra)
         except (SetNewsBlocked, SetNewsChallenged, PlaywrightTimeout) as e:
             last_err = e
+            if isinstance(e, PlaywrightTimeout):
+                extra["response_timeout_s"] = RETRY_RESPONSE_TIMEOUT_S
             log.warning("SET news: ดึงล้มเหลว ใน %.1f วิ (ครั้งที่ %d): %s",
                         time.monotonic() - t0, attempt, e)
             continue
@@ -516,6 +537,26 @@ def _backlog_put(backlog, sym, url, dt, failed=False, corrected=False):
         item["tries"] = item.get("tries", 0) + 1
 
 
+def _queue_late_f45(late, by_symbol):
+    """ส่ง F45 ที่เก่าเกินกรอบแจ้งเตือนเข้าคิว f45_backlog — ได้ตัวเลขลง earnings_results
+    แบบเงียบ ๆ ด้วยโควตาที่เหลือของรอบนี้/รอบถัดไป (ทางเดียวกับตัวที่เกินโควตาวันพีค)
+
+    ข้ามหุ้นที่รอบนี้มี F45 ฉบับใหม่กว่าอยู่แล้ว (by_symbol) หรือคิวมีฉบับใหม่กว่า
+    หมายเหตุ: คิวเก็บ F45_BACKLOG_MAX_DAYS วันนับจากเวลาข่าว — ข่าวเก่ากว่านั้นใช้ backfill_f45
+    """
+    if not late:
+        return
+    backlog = _load_f45_backlog()
+    for sym, it in late.items():
+        if by_symbol.get(sym, {}).get("f45_url"):
+            continue
+        if backlog.get(sym, {}).get("datetime", "") >= it["datetime"].isoformat():
+            continue
+        _backlog_put(backlog, sym, it["url"], it["datetime"],
+                     corrected="(แก้ไข" in it["headline"])
+    _save_f45_backlog(backlog)
+
+
 def _attach_f45_summaries(by_symbol):
     """เติมสรุปตัวเลข F45 ("f45"/"f45_data") ให้หุ้นที่มีข่าว F45
     และบันทึกตัวเลขลง earnings_results.csv
@@ -654,6 +695,26 @@ def news_data_age_hours():
     return (time.time() - mtime) / 3600
 
 
+POLL_MAX_DAYS_BACK = 7
+
+
+def poll_days_back(now=None):
+    """poll รอบถัดไปต้องดึงย้อนกี่วัน — นับเป็นวันปฏิทินจากรอบล่าสุดที่ดึงสำเร็จ (mtime news_seen.json)
+
+    0 = วันนี้ดึงสำเร็จไปแล้ว → เฉพาะข่าววันนี้ (เดิมดึง "เมื่อวาน+วันนี้" ทุกรอบ: วันพีคติดกัน
+    รายการเกิน ~1,450 ข่าว API ตอบไม่ทัน 45 วิ — ค่ำ 13 พ.ย. 2026 ถ้าดึงเฉพาะวันนี้เหลือ ~700)
+    1 = รอบแรกของวัน คลุมข่าวหลังรอบสุดท้ายของเมื่อวาน · มากกว่านั้น = อุดช่องที่บอทไม่ได้ดึง
+    (ศุกร์→จันทร์ = 3) สูงสุด POLL_MAX_DAYS_BACK · ยังไม่เคยดึง = 1
+    """
+    try:
+        mtime = os.path.getmtime(_SEEN_PATH)
+    except OSError:
+        return 1
+    now = now or datetime.datetime.now(_BKK)
+    last = datetime.datetime.fromtimestamp(mtime, _BKK)
+    return max(0, min(POLL_MAX_DAYS_BACK, (now.date() - last.date()).days))
+
+
 # ── หน้าที่หลักสองแบบ ───────────────────────────────────────────
 
 def check_new_earnings_news(max_age_hours: float = 14, days_back: int = 1):
@@ -670,6 +731,7 @@ def check_new_earnings_news(max_age_hours: float = 14, days_back: int = 1):
     seen = _load_seen()
     now = datetime.datetime.now(_BKK)
     by_symbol = {}
+    late_f45 = {}       # หุ้น → F45 ที่เก่าเกิน max_age_hours (ไม่แจ้ง แต่ต้องได้ตัวเลข)
     for it in news:
         kind = classify_earnings_news(it["headline"])
         if kind is None or it["id"] in seen:
@@ -682,6 +744,11 @@ def check_new_earnings_news(max_age_hours: float = 14, days_back: int = 1):
             continue
         seen[it["id"]] = it["datetime"].isoformat()
         if (now - it["datetime"]).total_seconds() / 3600 > max_age_hours:
+            # ไม่แจ้ง (กันสแปมย้อนหลัง) แต่ตัวเลขงบต้องไม่หาย: เดิม continue ตรงนี้ทำให้ F45
+            # ที่เก็บตกทีหลัง (ศุกร์ค่ำ→เช้าจันทร์ / หลังเครื่องปิดนาน / หลัง poll ล้มข้ามคืน)
+            # ไม่เคยถูกอ่านเลย — ลูปไล่ใหม่→เก่า จึงเก็บฉบับแรกที่เจอ (= ใหม่สุด) ต่อหุ้น
+            if kind == "F45" and it["url"] and it["symbol"] not in late_f45:
+                late_f45[it["symbol"]] = it
             continue
         entry = by_symbol.setdefault(it["symbol"], {
             "symbol": it["symbol"],
@@ -702,6 +769,7 @@ def check_new_earnings_news(max_age_hours: float = 14, days_back: int = 1):
         if it["datetime"] > entry["datetime"]:
             entry["datetime"] = it["datetime"]
     _save_seen(seen)
+    _queue_late_f45(late_f45, by_symbol)
     _attach_f45_summaries(by_symbol)
     return sorted(by_symbol.values(), key=lambda x: x["datetime"], reverse=True)
 
@@ -797,7 +865,101 @@ def load_filings_since(dt):
     return out
 
 
+# ── เติมตัวเลข F45 ที่หาย (รันมือ) ───────────────────────────────
+
+def backfill_f45(since, until=None, *, log_fn=print):
+    """เติมตัวเลข F45 ให้บริษัทที่ filings_log บอกว่ายื่นแล้ว แต่ earnings_results ยังไม่มีแถว
+
+    since/until = วันที่ข่าว (date) · "ไม่มีแถว" = ไม่มีแถวของหุ้นนั้นที่ news_datetime >= since
+    ดึงรายการข่าวทีละวัน (ทั้งฤดูในคำขอเดียวเกินทั้งเพดานเวลาและ PER_PAGE) เฉพาะวันที่มีตัวขาด
+    แล้วอ่านหน้า F45 รอบละ F45_DETAIL_MAX ฉบับ · เขียนผ่าน _log_f45_result ตัวเดิม (เวลาข่าวจริง,
+    กันซ้ำด้วย หุ้น+งวด+ปี → รันซ้ำได้) · ไม่แจ้งเตือน ไม่แตะ news_seen/คิว backlog
+    ควรรันตอนบอทไม่ได้ poll ข่าว (นอก 07:00–09:45 / 17:00–21:45 หรือเสาร์-อาทิตย์)
+    คืนรายงาน dict: missing / written / unparsed / no_page / not_in_list / failed_days
+    """
+    start = datetime.datetime.combine(since, datetime.time(0, 0), _BKK)
+    until = until or datetime.datetime.now(_BKK).date()
+    have = {r["symbol"] for r in load_results_since(start)}
+    need = {}                               # วัน → {หุ้นที่ยื่น F45 วันนั้นและยังไม่มีตัวเลข}
+    try:
+        with open(_FILINGS_PATH, encoding="utf-8-sig") as f:
+            for r in csv.DictReader(f):
+                day = (r.get("news_datetime") or "")[:10]
+                sym = r.get("symbol") or ""
+                if ("F45" not in (r.get("kinds") or "").split("/") or sym in have
+                        or not since.isoformat() <= day <= until.isoformat()):
+                    continue
+                need.setdefault(day, set()).add(sym)
+    except OSError:
+        pass
+    missing = set().union(*need.values()) if need else set()
+    rep = {"missing": len(missing), "written": 0, "unparsed": [], "no_page": [],
+           "not_in_list": [], "failed_days": []}
+    done = set()                            # ได้ตัวเลข/รู้ผลแล้ว — หุ้นเดียวยื่นหลายวันไม่อ่านซ้ำ
+    for day in sorted(need, reverse=True):  # ใหม่→เก่า: ฉบับล่าสุดของแต่ละหุ้นได้อ่านก่อน
+        want = need[day] - done
+        if not want:
+            continue
+        try:
+            news = fetch_company_news(days_back=0, end=datetime.date.fromisoformat(day))
+        except Exception as e:
+            log_fn(f"{day}: ดึงรายการข่าวไม่ได้ ({type(e).__name__}: {e})")
+            rep["failed_days"].append(day)
+            continue
+        picks = {}                          # หุ้น → ข่าว F45 ใหม่สุดของวันนั้น (news เรียงใหม่→เก่า)
+        for it in news:
+            if (it["symbol"] in want and it["symbol"] not in picks and it["url"]
+                    and classify_earnings_news(it["headline"]) == "F45"):
+                picks[it["symbol"]] = it
+        log_fn(f"{day}: ขาด {len(want)} · เจอ F45 ในรายการข่าว {len(picks)}")
+        syms = sorted(picks)
+        for i in range(0, len(syms), F45_DETAIL_MAX):
+            batch = syms[i:i + F45_DETAIL_MAX]
+            try:
+                details = fetch_news_details([picks[s]["url"] for s in batch])
+            except Exception as e:
+                log_fn(f"{day}: อ่านหน้า F45 ไม่ได้ ({type(e).__name__}: {e})")
+                details = {}
+            for sym in batch:
+                it = picks[sym]
+                text = details.get(it["url"])
+                if not text:
+                    rep["no_page"].append(sym)
+                    continue
+                parsed = parse_f45(text)
+                if not parsed:
+                    rep["unparsed"].append(sym)
+                    done.add(sym)
+                    continue
+                summary = format_f45_summary(parsed)
+                if "(แก้ไข" in it["headline"]:
+                    summary += " (📝 ฉบับแก้ไข)"
+                if _log_f45_result({"symbol": sym, "datetime": it["datetime"],
+                                    "f45": summary, "f45_data": parsed}):
+                    rep["written"] += 1
+                    done.add(sym)
+    known = done | set(rep["no_page"])
+    rep["not_in_list"] = sorted(missing - known)
+    rep["unparsed"].sort()
+    rep["no_page"] = sorted(set(rep["no_page"]) - done)
+    return rep
+
+
 if __name__ == "__main__":
+    if len(sys.argv) >= 3 and sys.argv[1] == "--backfill":
+        # python set_news.py --backfill 2026-10-15 [2026-11-20]
+        _since = datetime.date.fromisoformat(sys.argv[2])
+        _until = datetime.date.fromisoformat(sys.argv[3]) if len(sys.argv) > 3 else None
+        print(f"\nเติมตัวเลข F45 ที่หาย ตั้งแต่ {_since} (อ่านทีละวัน ใช้เวลาหลายนาที)...\n")
+        _rep = backfill_f45(_since, _until)
+        print(f"\nขาด {_rep['missing']} บริษัท · เติมได้ {_rep['written']}")
+        for _k, _label in (("unparsed", "อ่านหน้าได้แต่แกะตัวเลขไม่ได้"),
+                           ("no_page", "โหลดหน้าไม่สำเร็จ"),
+                           ("not_in_list", "ไม่เจอ F45 ในรายการข่าว"),
+                           ("failed_days", "วันที่ดึงรายการข่าวไม่ได้")):
+            if _rep[_k]:
+                print(f"{_label} ({len(_rep[_k])}): {' '.join(_rep[_k])}")
+        sys.exit(0)
     print("\nกำลังเช็คข่าว SET (~15-30 วินาที)...\n")
     rows = list_earnings_news(days_back=2)
     if not rows:
