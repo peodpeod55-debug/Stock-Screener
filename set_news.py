@@ -672,19 +672,34 @@ def _load_seen():
         return {}
 
 
-def _save_seen(seen):
+def _save_seen(seen, complete=True):
+    """บันทึกข่าวที่เห็นแล้ว — mtime ของไฟล์คือ "เวลาที่เก็บข่าวครบล่าสุด" (poll_days_back /
+    news_data_age_hours อ่าน)
+
+    complete=False = รอบนี้มีข่าวที่เขียน filings_log ไม่สำเร็จ (ยังไม่ถูกจดว่าเห็นแล้ว ต้องลองใหม่):
+    ยังบันทึกแถวที่เขียนสำเร็จ (ไม่งั้นรอบหน้าเขียนซ้ำ/แจ้งซ้ำ) แต่ *คงเวลาไฟล์เดิม* — ถ้าปล่อยให้ขยับ
+    poll_days_back() จะคืน 0 แล้วรอบถัดไปดึงเฉพาะวันนี้ ข่าวของเมื่อวานที่เขียนไม่ได้ไม่ถูกลองใหม่อีกเลย
+    (ถดถอยจาก b1ace59 — รีวิว 29 พ.ย. 2026 T-A) · ยังไม่เคยมีไฟล์ = ถือว่าครบล่าสุดเมื่อวาน (ดึงย้อน 1 วันต่อ)
+    """
     # เก็บเฉพาะ 7 วันล่าสุด กันไฟล์โตไม่จำกัด
     cutoff = (datetime.datetime.now(_BKK) - datetime.timedelta(days=7)).isoformat()
     pruned = {k: v for k, v in seen.items() if v >= cutoff}
     try:
+        keep = os.path.getmtime(_SEEN_PATH)
+    except OSError:
+        keep = time.time() - 86400
+    try:
         stock_core.save_json_atomic(_SEEN_PATH, pruned)
+        if not complete:
+            os.utime(_SEEN_PATH, (keep, keep))
     except Exception:
         pass
 
 
 def news_data_age_hours():
-    """อายุ (ชั่วโมง) ของข้อมูลข่าวรอบล่าสุดที่ดึงสำเร็จ — ดูจาก mtime ของ
-    news_seen.json ซึ่งถูกเขียนทุกครั้งที่ poll สำเร็จ (แม้ไม่มีข่าวใหม่)
+    """อายุ (ชั่วโมง) ของข้อมูลข่าวรอบล่าสุดที่ "เก็บครบ" — ดูจาก mtime ของ
+    news_seen.json ซึ่งขยับทุกครั้งที่ poll สำเร็จและเขียน filings_log ครบทุกแถว
+    (แม้ไม่มีข่าวใหม่) · รอบที่มีแถวเขียนไม่สำเร็จไม่ขยับ (ดู _save_seen)
 
     ใช้สองที่: สแกนโหมดข่าวแจ้งงบเช็คว่าข้อมูลสดพอไหม และ news poll
     คำนวณว่าต้องดึงย้อนกี่วันเพื่ออุดช่องที่ขาด — คืน None ถ้ายังไม่เคยดึงเลย"""
@@ -699,9 +714,10 @@ POLL_MAX_DAYS_BACK = 7
 
 
 def poll_days_back(now=None):
-    """poll รอบถัดไปต้องดึงย้อนกี่วัน — นับเป็นวันปฏิทินจากรอบล่าสุดที่ดึงสำเร็จ (mtime news_seen.json)
+    """poll รอบถัดไปต้องดึงย้อนกี่วัน — นับเป็นวันปฏิทินจากรอบล่าสุดที่เก็บครบ (mtime news_seen.json —
+    รอบที่เขียน filings_log ไม่ครบไม่นับ ดู _save_seen)
 
-    0 = วันนี้ดึงสำเร็จไปแล้ว → เฉพาะข่าววันนี้ (เดิมดึง "เมื่อวาน+วันนี้" ทุกรอบ: วันพีคติดกัน
+    0 = วันนี้เก็บครบไปแล้ว → เฉพาะข่าววันนี้ (เดิมดึง "เมื่อวาน+วันนี้" ทุกรอบ: วันพีคติดกัน
     รายการเกิน ~1,450 ข่าว API ตอบไม่ทัน 45 วิ — ค่ำ 13 พ.ย. 2026 ถ้าดึงเฉพาะวันนี้เหลือ ~700)
     1 = รอบแรกของวัน คลุมข่าวหลังรอบสุดท้ายของเมื่อวาน · มากกว่านั้น = อุดช่องที่บอทไม่ได้ดึง
     (ศุกร์→จันทร์ = 3) สูงสุด POLL_MAX_DAYS_BACK · ยังไม่เคยดึง = 1
@@ -732,6 +748,7 @@ def check_new_earnings_news(max_age_hours: float = 14, days_back: int = 1):
     now = datetime.datetime.now(_BKK)
     by_symbol = {}
     late_f45 = {}       # หุ้น → F45 ที่เก่าเกิน max_age_hours (ไม่แจ้ง แต่ต้องได้ตัวเลข)
+    unwritten = 0       # ข่าวที่เขียน filings_log ไม่สำเร็จรอบนี้ (>0 = ห้ามขยับตัวบอกเวลา)
     for it in news:
         kind = classify_earnings_news(it["headline"])
         if kind is None or it["id"] in seen:
@@ -740,7 +757,9 @@ def check_new_earnings_news(max_age_hours: float = 14, days_back: int = 1):
         if not _log_filing(it["datetime"], it["symbol"], [kind]):
             # เขียน filings_log ไม่ได้ (เช่น Excel เปิดค้าง) → ไม่ mark seen +
             # ไม่แจ้งรอบนี้ — รอบถัดไป (~10 นาที) เห็นข่าวนี้อีกและลองใหม่ทั้งชุด
-            # (แจ้งช้าดีกว่าแถวหายถาวรจากสรุปงบเช้า/สแกนโหมดข่าว)
+            # (แจ้งช้าดีกว่าแถวหายถาวรจากสรุปงบเช้า/สแกนโหมดข่าว) · จะ "เห็นอีก" ได้ต่อเมื่อ
+            # หน้าต่างดึงยังคลุมวันของข่าวนี้ → _save_seen ข้างล่างต้องไม่ขยับตัวบอกเวลา
+            unwritten += 1
             continue
         seen[it["id"]] = it["datetime"].isoformat()
         if (now - it["datetime"]).total_seconds() / 3600 > max_age_hours:
@@ -768,7 +787,7 @@ def check_new_earnings_news(max_age_hours: float = 14, days_back: int = 1):
             entry["f45_corrected"] = "(แก้ไข" in it["headline"]
         if it["datetime"] > entry["datetime"]:
             entry["datetime"] = it["datetime"]
-    _save_seen(seen)
+    _save_seen(seen, complete=not unwritten)
     _queue_late_f45(late_f45, by_symbol)
     _attach_f45_summaries(by_symbol)
     return sorted(by_symbol.values(), key=lambda x: x["datetime"], reverse=True)

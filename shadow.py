@@ -17,6 +17,7 @@ import os
 import csv
 import datetime
 from collections import defaultdict
+from zoneinfo import ZoneInfo
 
 import stock_core
 
@@ -25,6 +26,11 @@ SCAN_LOG_PATH = os.path.join(_BASE_DIR, "scan_log.csv")
 SHADOW_LOG_PATH = os.path.join(_BASE_DIR, "shadow_log.csv")
 
 HOLD_DAYS = 20  # ถือสูงสุดกี่วันทำการ (เท่า horizon ยาวสุดของ stats/backtest)
+
+_BKK = ZoneInfo("Asia/Bangkok")
+# แท่งวันนี้ถือว่า "ปิดแล้ว" เมื่อเลยเวลานี้ — SET จบ closing auction ~16:40 + Yahoo ช้า ~15 นาที
+# (ค่านี้ Claude เลือก · รอบสแกนอัตโนมัติ 17:30 ที่เรียก update_shadow อยู่หลังเวลานี้แล้ว)
+BAR_CLOSED_AFTER = datetime.time(17, 0)
 
 _SHADOW_COLUMNS = ["scan_date", "ticker", "earn_date", "score",
                    "entry_date", "entry", "stop",
@@ -123,9 +129,20 @@ def _append_closed(rows):
 
 # ── replay ไม้หนึ่งไม้จากราคาย้อนหลัง ───────────────────────────
 
-def _simulate(entry, hist):
+def _last_bar_is_live(hist, now):
+    """แท่งสุดท้ายเป็นของวันนี้และตลาดยังไม่ปิดจริง (ก่อน BAR_CLOSED_AFTER) — Close ของมันคือราคาระหว่างวัน"""
+    if not len(hist):
+        return False
+    return hist.index[-1].date() >= now.date() and now.time() < BAR_CLOSED_AFTER
+
+
+def _simulate(entry, hist, live_last=False):
     """คืน dict ไม้เงา: reason = stop/time (ปิดแล้ว), open (ยังถือ),
-    waiting (ยังไม่ถึงวันเข้า), skip (เปิดมาก็หลุด ⛔ แล้ว — ไม่เข้าตามกติกา)"""
+    waiting (ยังไม่ถึงวันเข้า), skip (เปิดมาก็หลุด ⛔ แล้ว — ไม่เข้าตามกติกา)
+
+    live_last=True = แท่งสุดท้ายของ hist ยังไม่ปิด (พิมพ์ "เงา" ระหว่างตลาดเปิด): ราคาเปิดของมันเป็นของจริง
+    (เข้าไม้/ตัดสิน skip ได้) แต่ห้ามใช้ตัดสินจุดออก — กติกาคือ "ราคาปิด" หลุด ⛔ / ครบวันที่ราคาปิด
+    เดิมตัดสินจากราคาระหว่างวันแล้วเขียน shadow_log.csv ถาวร (รีวิว 29 พ.ย. 2026 T-G)"""
     dates = list(hist.index.date)
     opens, closes = hist["Open"], hist["Close"]
     start = next((i for i, dt in enumerate(dates) if dt > entry["scan_date"]), None)
@@ -156,7 +173,8 @@ def _simulate(entry, hist):
     if price_in <= stop:
         return result("skip")
 
-    for j in range(start, len(dates)):
+    judged = len(dates) - 1 if live_last else len(dates)   # แท่งที่ปิดแล้วเท่านั้นที่ตัดสินจุดออกได้
+    for j in range(start, judged):
         if float(closes.iloc[j]) < stop:
             return result("stop", j, float(closes.iloc[j]))
         if j - start + 1 >= HOLD_DAYS:
@@ -168,11 +186,13 @@ def _simulate(entry, hist):
     return out
 
 
-def update_shadow():
+def update_shadow(now=None):
     """อัปเดตไม้เงาทั้งหมด: ไม้ใหม่/ยังเปิดยิง Yahoo ตัวละครั้ง ไม้ปิดแล้วอ่าน cache
 
     คืน {"closed": [...], "open": [...], "waiting": n, "failed": [tickers]}
-    ไม้ที่เพิ่งปิดในรอบนี้ถูกต่อท้าย shadow_log.csv ให้เอง"""
+    ไม้ที่เพิ่งปิดในรอบนี้ถูกต่อท้าย shadow_log.csv ให้เอง
+    now (เวลาไทย, เทสต์ฉีดได้): ระหว่างตลาดเปิดแท่งวันนี้ยังไม่ปิด — ไม่ใช้ตัดสินจุดออก (ดู _simulate)"""
+    now = now or datetime.datetime.now(_BKK)
     entries = _load_scan_entries()
     cached = load_closed()
     done = {(t["ticker"], t["earn_date"]) for t in cached}
@@ -195,8 +215,9 @@ def update_shadow():
             failed.append(ticker)
             continue
         _, hist = fetched
+        live_last = _last_bar_is_live(hist, now)
         for e in items:
-            t = _simulate(e, hist)
+            t = _simulate(e, hist, live_last=live_last)
             if t["reason"] in ("stop", "time", "skip"):
                 newly_closed.append(t)
             elif t["reason"] == "open":
