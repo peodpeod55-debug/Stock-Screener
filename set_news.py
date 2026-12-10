@@ -32,7 +32,8 @@ _BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 _SEEN_PATH = os.path.join(_BASE_DIR, "news_seen.json")
 
 NEWS_PAGE = "https://www.set.or.th/th/market/news-and-alert/news?newsType=company"
-_API_PATH = "/api/cms/v1/news/set"
+_API_PATH = "/api/cms/v1/news/set"   # คำขอต้นทางที่ SPA ยิง (ใช้ดักเพื่อสลับ query เท่านั้น)
+_API_SUFFIX = "/news/set"            # path ลงท้ายของ "คำตอบ" — ดู _is_news_api_url
 PER_PAGE = 3000  # วันพีคฤดูงบ บริษัทแจ้งข่าวรวมกันหลายร้อยรายการ
 
 RESPONSE_TIMEOUT_S = 45  # รอ API ของหน้าเว็บตอบนานสุด (เดิม 90 วิ — ล่มทีนึงเผาเวลาเปล่า)
@@ -90,6 +91,27 @@ def _is_challenge_html(html: str) -> bool:
     return any(m in low for m in _CHALLENGE_MARKERS)
 
 
+def _is_news_api_url(url) -> bool:
+    """True = URL นี้คือ API รายการข่าวของ SET ไม่ว่าตอบจากโฮสต์ไหนใต้ set.or.th
+    (ฟังก์ชันล้วน เทสต์ได้)
+
+    ตั้งแต่ ~30 พ.ย. 2026 คำขอ www.set.or.th/api/cms/v1/news/set บางรอบถูกตอบ 302 ไป
+    api2.cms.set.or.th/api/v1/news/set (query ติดไปครบ ข้อมูลชุดเดียวกัน) — เดิมเช็ค
+    `_API_PATH in url` ซึ่ง URL ปลายทางไม่มี "/cms/" → คำตอบมาถึงใน ~0.5 วิแต่ไม่ถูกรับ
+    รอจนหมดเวลา (~23% ของรอบ วินิจฉัย 10 ธ.ค. 2026) · เช็คจาก path ลงท้าย + โดเมน
+    แทน ไม่ผูกกับโฮสต์/คำนำหน้า path ที่ SET ย้ายได้อีก
+    """
+    import urllib.parse as up
+    try:
+        parts = up.urlsplit(url or "")
+    except ValueError:
+        return False
+    host = (parts.hostname or "").lower()
+    if host != "set.or.th" and not host.endswith(".set.or.th"):
+        return False
+    return parts.path.rstrip("/").endswith(_API_SUFFIX)
+
+
 def _timeout_reason(bad, exc):
     """รอคำตอบ 200 ไม่ทัน — แต่ถ้าระหว่างรอมีใบที่ถูกปฏิเสธ นั่นคือสาเหตุจริง
 
@@ -140,7 +162,7 @@ def _fetch_once(days_back: int, timeout_s: int,
     bad = []            # สถานะ != 200 ที่ API ข่าวตอบกลับมา (ตัวแรกคือสาเหตุจริง)
 
     def _watch(resp):
-        if _API_PATH not in resp.url or "sourceId=company" not in resp.url:
+        if not _is_news_api_url(resp.url) or "sourceId=company" not in resp.url:
             return
         if resp.status >= 400:  # 3xx = redirect ระหว่างทาง ไม่ใช่การบล็อก
             log.warning("SET news API ตอบ %s: %s", resp.status, resp.url)
@@ -164,9 +186,10 @@ def _fetch_once(days_back: int, timeout_s: int,
                 page.on("response", _watch)
                 # หน้า newsType=company จะเรียก API พร้อม sourceId=company
                 # เอง — รอเก็บคำตอบของคำขอนั้น (ที่ถูกสลับพารามิเตอร์แล้ว)
+                # คำตอบอาจมาจากโฮสต์ที่ถูกส่งต่อ (302) — query ที่สลับไว้ติดไปด้วย
                 try:
                     with page.expect_response(
-                        lambda r: _API_PATH in r.url
+                        lambda r: _is_news_api_url(r.url)
                         and "sourceId=company" in r.url
                         and r.status == 200,
                         timeout=response_timeout_s * 1000,
@@ -284,7 +307,7 @@ def fetch_news_details(urls, timeout_s: int = 90):
                 )
                 page = ctx.new_page()
                 with page.expect_response(
-                    lambda r: _API_PATH in r.url and r.status == 200,
+                    lambda r: _is_news_api_url(r.url) and r.status == 200,
                     timeout=timeout_s * 1000,
                 ):
                     page.goto(NEWS_PAGE, wait_until="domcontentloaded",
