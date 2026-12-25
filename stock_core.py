@@ -267,21 +267,41 @@ def _get_earnings_dates(stock, used_ticker):
     return all_dates, manual
 
 
-def _earnings_day_reaction(hist, closes, last_earn):
+MARKET_OPEN = datetime.time(10, 0)
+MARKET_CLOSE = datetime.time(16, 30)
+
+
+def reaction_bars(dates, vols, earn_date, filed_at=None):
+    """แท่งที่ตลาดตอบรับงบได้ → (ตำแหน่งแท่งที่มีแล้ว, ต้องใช้กี่แท่ง) — มีไม่ครบ = ยังตัดสินไม่ได้
+
+    ยื่นหลังปิดตลาด → วันซื้อขายแรกหลังวันยื่น (แท่งของวันยื่นเกิดก่อนข่าว) · ก่อนเปิด → วันนั้น ·
+    ระหว่างวัน หรือไม่รู้เวลา → สองวันซื้อขายแรกนับจากวันงบ ให้ผู้เรียกเลือกวันที่วอลุ่มพุ่งกว่า
+    ข้ามแท่งวอลุ่ม 0: Yahoo สร้างแท่งหลอกในวันหยุดบางวัน (16 ธ.ค. 2026)
+    """
+    needed = 2
+    if filed_at is not None:
+        earn_date = filed_at.date()
+        if filed_at.time() >= MARKET_CLOSE:
+            earn_date += datetime.timedelta(days=1)
+            needed = 1
+        elif filed_at.time() < MARKET_OPEN:
+            needed = 1
+    traded = [i for i, day in enumerate(dates) if day >= earn_date and vols.iloc[i] > 0]
+    return traded[:needed], needed
+
+
+def _earnings_day_reaction(hist, closes, last_earn, filed_at=None):
     """ปฏิกิริยาราคา "วันที่ตลาดตอบรับงบ" (คำนวณย้อนหลังจากราคา 1 ปี)
 
-    บริษัทไทยจำนวนมากประกาศงบหลังตลาดปิด → ปฏิกิริยาจริงไปเกิด
-    วันซื้อขายถัดไป จึงดู 2 วันซื้อขายแรกตั้งแต่วันงบ แล้วเลือกวันที่
-    วอลุ่มพุ่งกว่าเป็นวันตอบรับ
+    filed_at = เวลายื่นงบ (None = ไม่รู้) — ดู reaction_bars · ยังไม่มีแท่งหลังข่าว = None
     """
     if last_earn is None:
         return None
     dates = list(hist.index.date)
-    start = next((i for i, dt in enumerate(dates) if dt >= last_earn), None)
-    if start is None or start == 0:
-        return None
-
     vols = hist["Volume"]
+    bars, _ = reaction_bars(dates, vols, last_earn, filed_at)
+    if not bars or bars[0] == 0:
+        return None
 
     def day_metrics(i):
         prev_close = closes.iloc[i - 1]
@@ -295,10 +315,7 @@ def _earnings_day_reaction(hist, closes, last_earn):
             "vol_ratio": vr,
         }
 
-    candidates = [day_metrics(i) for i in (start, start + 1) if i < len(dates)]
-    if not candidates:
-        return None
-    return max(candidates, key=lambda m: m["vol_ratio"] or 0)
+    return max((day_metrics(i) for i in bars), key=lambda m: m["vol_ratio"] or 0)
 
 
 def _post_earnings_signals(hist, closes, price, last_earn):
@@ -722,13 +739,16 @@ def _fetch_stock_data(ticker: str):
     # วันที่บันทึกเองชนะวันจาก Yahoo (กรณีบริษัทเลื่อนวันประกาศ)
     next_earn = min((dt for dt in manual_dates if dt > today), default=None) \
         or min((dt for dt in earn_dates if dt > today), default=None)
-    since_earn_pct = None
+    since_earn_pct = filed_at = None
+    awaiting_reaction = False
     if last_earn is not None:
-        # ฐานเทียบ = ราคาปิดวันซื้อขายสุดท้ายก่อนวันงบออก
-        mask = [d < last_earn for d in hist.index.date]
-        prior_closes = closes[mask]
-        if len(prior_closes) > 0:
-            since_earn_pct = _pct(prior_closes.iloc[-1], price)
+        import set_news  # import ในฟังก์ชัน: set_news เอง import stock_core (กันวนซ้ำ)
+        filed_at = set_news.results_filed_at(_base_symbol(used_ticker), last_earn)
+        # ฐานเทียบ = ราคาปิดก่อนแท่งแรกที่ตลาดตอบรับงบได้ (ยื่นหลังปิดตลาด = ราคาปิดของวันยื่น)
+        bars, _ = reaction_bars(hist.index.date, vols, last_earn, filed_at)
+        awaiting_reaction = not bars
+        if bars and bars[0] > 0:             # แท่งแรกของหุ้นเพิ่งเข้าเทรด = ไม่มีราคาก่อนงบให้เทียบ
+            since_earn_pct = _pct(closes.iloc[bars[0] - 1], price)
 
     data = {
         "ticker": used_ticker,
@@ -758,7 +778,8 @@ def _fetch_stock_data(ticker: str):
         "days_since_earnings": (today - last_earn).days if last_earn else None,
         "days_to_earnings": (next_earn - today).days if next_earn else None,
         "since_earnings_pct": since_earn_pct,
-        "earn_reaction": _earnings_day_reaction(hist, closes, last_earn),
+        "awaiting_reaction": awaiting_reaction,      # ยังไม่มีวันซื้อขายหลังแจ้งงบ
+        "earn_reaction": _earnings_day_reaction(hist, closes, last_earn, filed_at),
         "post_signals": _post_earnings_signals(hist, closes, price, last_earn),
         "fetched_time": datetime.datetime.now(_BKK).strftime("%H:%M"),
     }

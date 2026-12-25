@@ -71,5 +71,5 @@ def _state_in_tmp(monkeypatch, tmp_path):
     import shadow
     monkeypatch.setattr(shadow, "SCAN_LOG_PATH", str(tmp_path / "scan_log.csv"))
     monkeypatch.setattr(shadow, "SHADOW_LOG_PATH", str(tmp_path / "shadow_log.csv"))
-    for name in ("_FILINGS_PATH", "_RESULTS_PATH", "_F45_BACKLOG_PATH"):
+    for name in ("_FILINGS_PATH", "_RESULTS_PATH", "_CUMULATIVE_PATH", "_F45_BACKLOG_PATH"):
         monkeypatch.setattr(set_news, name, str(tmp_path / os.path.basename(getattr(set_news, name))))

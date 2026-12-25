@@ -57,6 +57,7 @@ THU = THU_0900.date().isoformat()   # วันตามเวลาที่ fr
 @pytest.fixture
 def env(monkeypatch):
     monkeypatch.setattr(tb, "_load_chat_ids", lambda: [111, 222])
+    tb.set_news._save_seen({})          # ข่าวเช้านี้ดึงครบแล้ว — เทสต์ไฟล์นี้ไม่ได้ดูการดึงข่าว
     tb._fail_counts.clear()
     tb._done.clear()
     yield SimpleNamespace()

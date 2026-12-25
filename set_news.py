@@ -19,6 +19,7 @@ import json
 import logging
 import time
 import datetime
+import functools
 import threading
 from zoneinfo import ZoneInfo
 
@@ -344,17 +345,41 @@ def _extract_numbers(line: str):
     return out
 
 
+_THAI_MONTHS = ("มกราคม", "กุมภาพันธ์", "มีนาคม", "เมษายน", "พฤษภาคม", "มิถุนายน",
+                "กรกฎาคม", "สิงหาคม", "กันยายน", "ตุลาคม", "พฤศจิกายน", "ธันวาคม")
+
+
+def _f45_columns(text):
+    """(คอลัมน์สะสมคลุมกี่เดือน, เดือนสิ้นงวด) จากหัวตารางของแบบ F45 — อ่านไม่ได้ = None
+
+    หัวตารางอยู่ระหว่างชื่อแบบกับแถว "สิ้นสุดวันที่": "ไตรมาสที่ 3   9 เดือน" · "12 เดือน" · "6 เดือน" ·
+    "ไตรมาสที่ 1" (ไม่มีคอลัมน์สะสมแยก — ตัวมันเองคือ 3 เดือนแรก)"""
+    m = re.search(r"แบบสรุปผลการดำเนินงาน(.*?)^\s*สิ้นสุดวันที่([^\n]*)", text, re.S | re.M)
+    if not m:
+        return None, None
+    head, ends = m.groups()
+    cum = re.search(r"(\d+)\s*เดือน", head)
+    if cum:
+        months = int(cum.group(1))
+    else:
+        months = 3 if re.search(r"ไตรมาสที่\s*1", head) else None
+    return months, next((n for n, name in enumerate(_THAI_MONTHS, 1) if name in ends), None)
+
+
 def parse_f45(text: str):
     """อ่านแบบสรุปผลการดำเนินงาน (F45) จากข้อความหน้าเว็บ
 
-    คืน {"period", "year", "profit_cur", "profit_prior"} (กำไรหน่วย: บาท)
+    คืน {"period", "year", "profit_cur", "profit_prior", "end_month", "cumulative"} (กำไรหน่วย: บาท)
     หรือ None ถ้าอ่านไม่ได้ — เค้าโครง F45 เป็นมาตรฐานเดียวกันทุกบริษัท:
     บรรทัด "กำไร (ขาดทุน)" แรกคือกำไรสุทธิ [ปีนี้ ปีก่อน ...]
-    (แบบราย 6/9 เดือนมี 4 คอลัมน์ — สองตัวแรกคือไตรมาสล่าสุดเสมอ)
+    (แบบราย 6/9 เดือนมี 4 คอลัมน์ — สองตัวแรกคือไตรมาสล่าสุดเสมอ สองตัวหลังคือสะสมตั้งแต่ต้นปี)
+    งบปี/ครึ่งปีมีแต่เลขสะสม → profit_cur/profit_prior เป็นเลขทั้งงวด ไม่ใช่ไตรมาสล่าสุด (ดู _read_f45)
+    cumulative = (กี่เดือน, ปีนี้, ปีก่อน) หรือ None
     """
     if "F45" not in text:
         return None
     unit = 1000.0 if re.search(r"หน่วย\s*:\s*พันบาท", text) else 1.0
+    months, end_month = _f45_columns(text)
 
     m = re.search(r"ไตรมาสที่\s*(\d)", text)
     if m:
@@ -363,7 +388,8 @@ def parse_f45(text: str):
         period = "งบปี"
     else:
         m6 = re.search(r"งวด\s*(\d+)\s*เดือน", text)
-        period = f"งวด {m6.group(1)} ด." if m6 else ""
+        n = m6.group(1) if m6 else months      # แบบครึ่งปี: หัวข้อเขียน "งวดครึ่งปี" เลขเดือนอยู่ที่หัวตาราง
+        period = f"งวด {n} ด." if n else ""
 
     year = None
     ym = re.search(r"^ปี\s+(\d{4})\s+(\d{4})", text, re.M)
@@ -375,39 +401,57 @@ def parse_f45(text: str):
             continue
         nums = _extract_numbers(line)
         if len(nums) >= 2:
+            if len(nums) >= 4:
+                cum = nums[2:4]
+            elif period.startswith("Q") and months != 3:
+                cum = None                     # แบบรายไตรมาสที่ไม่มีคอลัมน์สะสม — สองเลขนี้คือไตรมาสเดียว
+            else:
+                cum = nums[:2]
             return {
                 "period": period,
                 "year": year,
                 "profit_cur": nums[0] * unit,
                 "profit_prior": nums[1] * unit,
+                "end_month": end_month,
+                "cumulative": (months, cum[0] * unit, cum[1] * unit) if cum and months else None,
             }
     return None
 
 
-def format_f45_summary(f45) -> str:
-    """สรุปสั้นๆ เช่น "Q1/2569: กำไร 120.5 ลบ. (+45% YoY)" """
-    cur, prior = f45["profit_cur"], f45["profit_prior"]
+def _profit_phrase(cur, prior) -> str:
+    """เทียบกำไรกับปีก่อนเป็นคำ เช่น "กำไร 120.5 ลบ. (+45% YoY)" (หน่วยบาท)"""
     cur_mb, prior_mb = cur / 1e6, prior / 1e6
-    label = f45["period"] or "งวดล่าสุด"
-    if f45["year"]:
-        label += f"/{f45['year']}"
-
     if cur >= 0 and prior > 0:
         pct = (cur - prior) / prior * 100
-        body = f"กำไร {cur_mb:,.1f} ลบ. ({pct:+.0f}% YoY)"
-    elif cur >= 0 and prior <= 0:
-        body = (f"พลิกเป็นกำไร {cur_mb:,.1f} ลบ. "
+        return f"กำไร {cur_mb:,.1f} ลบ. ({pct:+.0f}% YoY)"
+    if cur >= 0 and prior <= 0:
+        return (f"พลิกเป็นกำไร {cur_mb:,.1f} ลบ. "
                 f"(ปีก่อนขาดทุน {abs(prior_mb):,.1f} ลบ.)")
-    elif cur < 0 and prior >= 0:
-        body = f"พลิกเป็นขาดทุน {abs(cur_mb):,.1f} ลบ."
-    else:
-        pct = (abs(cur) - abs(prior)) / abs(prior) * 100 if prior else None
-        trend = ""
-        if pct is not None:
-            trend = (f" (ขาดทุนเพิ่ม {pct:.0f}%)" if pct > 0
-                     else f" (ขาดทุนลด {abs(pct):.0f}%)")
-        body = f"ขาดทุน {abs(cur_mb):,.1f} ลบ.{trend}"
-    return f"{label}: {body}"
+    if cur < 0 and prior >= 0:
+        return f"พลิกเป็นขาดทุน {abs(cur_mb):,.1f} ลบ."
+    pct = (abs(cur) - abs(prior)) / abs(prior) * 100 if prior else None
+    trend = ""
+    if pct is not None:
+        trend = (f" (ขาดทุนเพิ่ม {pct:.0f}%)" if pct > 0
+                 else f" (ขาดทุนลด {abs(pct):.0f}%)")
+    return f"ขาดทุน {abs(cur_mb):,.1f} ลบ.{trend}"
+
+
+def format_f45_summary(f45) -> str:
+    """สรุปสั้นๆ เช่น "Q1/2569: กำไร 120.5 ลบ. (+45% YoY)"
+
+    งบปี/ครึ่งปี: ไตรมาสล่าสุดขึ้นก่อน ตามด้วยเลขทั้งงวด — แยกไตรมาสไม่ได้ก็บอกเหตุผล"""
+    year = f"/{f45['year']}" if f45["year"] else ""
+    body = _profit_phrase(f45["profit_cur"], f45["profit_prior"])
+    label = f"{f45['period'] or 'งวดล่าสุด'}{year}"
+    cumulative = f45.get("cumulative")
+    if f45["period"].startswith("Q") or not cumulative:
+        return f"{label}: {body}"
+    months = cumulative[0]
+    if f45.get("quarter") is None:
+        return f"{label}: {body} • แยก Q{months // 3} ไม่ได้ (ไม่มีเลข {months - 3} เดือน)"
+    whole = "ทั้งปี" if months == 12 else f"{months} เดือน"
+    return f"Q{months // 3}{year}: {_profit_phrase(*f45['quarter'])} • {whole}: {body}"
 
 
 # ── เกณฑ์ "งบโตแรง" (ตรงกับ workflow: โต ≥30% YoY หรือพลิกเป็นกำไร) ──
@@ -415,19 +459,124 @@ def format_f45_summary(f45) -> str:
 MIN_STRONG_GROWTH_PCT = 30
 
 
-def f45_growth_pct(parsed):
+def _growth_pct(cur, prior):
     """%YoY เทียบปีก่อน — None ถ้าปีก่อนไม่มีกำไรให้เทียบ"""
-    if parsed["profit_prior"] > 0:
-        return (parsed["profit_cur"] - parsed["profit_prior"]) / parsed["profit_prior"] * 100
-    return None
+    return (cur - prior) / prior * 100 if prior > 0 else None
+
+
+def f45_growth_pct(parsed):
+    """%YoY ของเลขบนแบบฟอร์ม (งบปี = ทั้งปีเทียบทั้งปี)"""
+    return _growth_pct(parsed["profit_cur"], parsed["profit_prior"])
+
+
+def _is_strong_quarter(quarter) -> bool:
+    """quarter = (กำไรไตรมาสล่าสุด, ปีก่อน) · None = แยกไตรมาสไม่ได้ → ไม่ตัดสินว่าแรง"""
+    if quarter is None or quarter[0] <= 0:
+        return False
+    growth = _growth_pct(*quarter)
+    return growth is None or growth >= MIN_STRONG_GROWTH_PCT      # None = พลิกเป็นกำไร
 
 
 def f45_is_strong(parsed) -> bool:
-    if parsed["profit_cur"] <= 0:
+    """งบโตแรงไหม — ดูเฉพาะไตรมาสล่าสุด (parsed["quarter"] จาก _read_f45) ไม่ใช่เลขทั้งปี:
+    FPT งบปี 2569 ทั้งปี +38% แต่ไตรมาส 4 พลิกเป็นขาดทุน (9 เดือนแรกตลาดรู้ไปแล้ว)"""
+    return _is_strong_quarter(parsed["quarter"])
+
+
+# ── เลขสะสมจาก F45 (ไว้หักออกจากงบปี/ครึ่งปี ให้เหลือไตรมาสล่าสุด) ──
+# แยกไฟล์จาก earnings_results.csv เพราะไฟล์นั้น tools/season_report.py อ่านตามนิยามที่ล็อกไว้
+
+_CUMULATIVE_PATH = os.path.join(_BASE_DIR, "f45_cumulative.csv")
+
+
+def _period_end(parsed, news_dt):
+    """เดือนสิ้นงวดแบบ "2026-09" (ค.ศ.) — None ถ้าแบบฟอร์มไม่บอกเดือน
+
+    แถว "ปี" บริษัทกรอกเองไม่เหมือนกัน: บางรายใส่ปีปฏิทินของวันสิ้นงวด บางรายใส่ปีบัญชีซึ่งมากกว่า 1 ปี
+    จึงยึดสิ้นงวดล่าสุดก่อนวันยื่น · แถวปีเก่ากว่านั้น = เพิ่งยื่นงบค้างปีเก่า เชื่อแถวปี"""
+    month = parsed.get("end_month")
+    if not month:
+        return None
+    year = news_dt.year if month < news_dt.month else news_dt.year - 1
+    if parsed["year"]:
+        year = min(year, int(parsed["year"]) - 543)
+    return f"{year}-{month:02d}"
+
+
+def _load_cumulative():
+    """{หุ้น: [แถวเลขสะสม ตามลำดับที่เขียน]} (กำไรหน่วยบาท) — ไฟล์ไม่มี/แถวเสีย ข้ามไปไม่ล้ม caller"""
+    out = {}
+    try:
+        with open(_CUMULATIVE_PATH, encoding="utf-8-sig", newline="") as f:
+            for r in csv.DictReader(f):
+                try:
+                    out.setdefault(r["symbol"], []).append({
+                        "news_datetime": r["news_datetime"],
+                        "end": r["period_end"],
+                        "months": int(r["months"]),
+                        "cur": float(r["profit_mb"]) * 1e6,
+                        "prior": float(r["profit_prior_mb"]) * 1e6,
+                    })
+                except (KeyError, ValueError, TypeError):
+                    continue
+    except OSError:
+        pass
+    return out
+
+
+def _last_quarter(history, end, months, cur, prior):
+    """(กำไรไตรมาสล่าสุด, ปีก่อน) = เลขสะสมงวดนี้ − เลขสะสมที่จบก่อนหน้า 3 เดือน · ไม่มีงวดก่อน = None"""
+    year, month = map(int, end.split("-"))
+    i = year * 12 + month - 1 - 3
+    want = (f"{i // 12}-{i % 12 + 1:02d}", months - 3)
+    for row in reversed(history):              # ฉบับแก้ไขต่อท้ายไฟล์ — ใช้ฉบับล่าสุด
+        if (row["end"], row["months"]) == want:
+            return cur - row["cur"], prior - row["prior"]
+    return None
+
+
+def _read_f45(symbol, text, news_dt):
+    """parse_f45 + "end" (เดือนสิ้นงวด) + "quarter" (กำไรไตรมาสล่าสุด, ปีก่อน)
+
+    แบบรายไตรมาส = เลขบนแบบฟอร์ม · แบบที่มีแต่เลขสะสม = หักงวดสะสมก่อนหน้าที่เคยเก็บไว้
+    ไม่มีงวดก่อนให้หัก = None (ห้ามเอาเลขทั้งปีไปตัดสินแทนไตรมาส)"""
+    parsed = parse_f45(text)
+    if not parsed:
+        return None
+    parsed["end"] = _period_end(parsed, news_dt)
+    cumulative = parsed.get("cumulative")
+    if parsed["period"].startswith("Q"):
+        parsed["quarter"] = (parsed["profit_cur"], parsed["profit_prior"])
+    elif cumulative and parsed["end"]:
+        parsed["quarter"] = _last_quarter(_load_cumulative().get(symbol, []), parsed["end"], *cumulative)
+    else:
+        parsed["quarter"] = None
+    return parsed
+
+
+def _log_cumulative(entry):
+    """ต่อท้าย f45_cumulative.csv — เลขเดิมของงวดเดิมไม่เขียนซ้ำ ฉบับแก้ไขต่อเป็นแถวใหม่ · คืน False ถ้าเขียนไม่ได้"""
+    parsed = entry["f45_data"]
+    cumulative, end = parsed.get("cumulative"), parsed.get("end")
+    if not cumulative or not end:
+        return True
+    months, cur, prior = cumulative
+    values = [str(round(cur / 1e6, 6)), str(round(prior / 1e6, 6))]
+    same = [r for r in _load_cumulative().get(entry["symbol"], []) if (r["end"], r["months"]) == (end, months)]
+    if same and [str(round(same[-1][k] / 1e6, 6)) for k in ("cur", "prior")] == values:
+        return True
+    is_new = not os.path.exists(_CUMULATIVE_PATH)
+    try:
+        with open(_CUMULATIVE_PATH, "a", newline="", encoding="utf-8-sig") as f:
+            w = csv.writer(f)
+            if is_new:
+                w.writerow(["news_datetime", "symbol", "period_end", "months", "profit_mb", "profit_prior_mb"])
+            w.writerow([entry["datetime"].strftime("%Y-%m-%d %H:%M"), entry["symbol"], end, months, *values])
+    except Exception as e:
+        log.warning("เขียน f45_cumulative.csv ไม่ได้ (%s: %s) — %s จะลองใหม่รอบหน้า",
+                    type(e).__name__, e, entry.get("symbol"))
         return False
-    if parsed["profit_prior"] <= 0:
-        return True  # พลิกเป็นกำไร
-    return f45_growth_pct(parsed) >= MIN_STRONG_GROWTH_PCT
+    return True
 
 
 # ── สะสมตัวเลขงบลงไฟล์ (ไว้วิเคราะห์ว่างบโต → drift แรงจริงไหม) ──
@@ -447,6 +596,8 @@ def _log_f45_result(entry):
     parsed = entry.get("f45_data")
     if not parsed:
         return True  # ไม่มีตัวเลขให้เขียน = ไม่ใช่ความล้มเหลว
+    if not _log_cumulative(entry):
+        return False  # เลขสะสมหาย = แยกไตรมาส 4 ของปีนั้นไม่ได้อีก → ให้ผู้เรียกคงในคิวลองใหม่ทั้งชุด
     key = (entry["symbol"], parsed.get("period") or "", str(parsed.get("year") or ""))
     new_vals = (f"{parsed['profit_cur'] / 1e6:.2f}",
                 f"{parsed['profit_prior'] / 1e6:.2f}",
@@ -625,7 +776,7 @@ def _attach_f45_summaries(by_symbol):
                          failed=True,
                          corrected=by_symbol[sym].get("f45_corrected", False))
             continue
-        parsed = parse_f45(text)
+        parsed = _read_f45(sym, text, by_symbol[sym]["datetime"])
         if not parsed:
             backlog.pop(sym, None)  # อ่านเนื้อหาได้แต่ parse ไม่ได้ — ไม่ลองซ้ำ
             continue
@@ -648,14 +799,14 @@ def _attach_f45_summaries(by_symbol):
         if not text:
             item["tries"] = item.get("tries", 0) + 1
             continue
-        parsed = parse_f45(text)
-        if not parsed:
-            del backlog[sym]  # อ่านเนื้อหาได้แต่ parse ไม่ได้ — ไม่ลองซ้ำ
-            continue
         try:
             dt = datetime.datetime.fromisoformat(item["datetime"])
         except (KeyError, ValueError):
             dt = datetime.datetime.now(_BKK)
+        parsed = _read_f45(sym, text, dt)
+        if not parsed:
+            del backlog[sym]  # อ่านเนื้อหาได้แต่ parse ไม่ได้ — ไม่ลองซ้ำ
+            continue
         summary = format_f45_summary(parsed)
         if item.get("corrected"):
             summary += " (📝 ฉบับแก้ไข)"
@@ -683,6 +834,12 @@ def classify_earnings_news(headline: str):
     if "คำอธิบายและวิเคราะห์ของฝ่ายจัดการ" in h or "MD&A" in h.upper():
         return "MD&A"
     return None
+
+
+def _is_f45_form(headline: str) -> bool:
+    """ฉบับที่มีตารางตัวเลขให้อ่าน — บางบริษัท (PTT, KBANK) ลงเอกสารอีกฉบับหัวข้อ "สรุปผลการดำเนินงานของธนาคาร…"
+    คู่กันในนาทีเดียว เดิมบอทเปิดฉบับนั้นแล้วไม่เคยได้ตัวเลข"""
+    return "(F45)" in headline
 
 
 # ── สถานะข่าวที่เห็นแล้ว (กันแจ้งซ้ำ) ───────────────────────────
@@ -719,6 +876,14 @@ def _save_seen(seen, complete=True):
         pass
 
 
+def last_complete_fetch():
+    """เวลาที่ดึงข่าวครบรอบล่าสุด (mtime ของ news_seen.json — ดู _save_seen) · None = ยังไม่เคยดึง"""
+    try:
+        return datetime.datetime.fromtimestamp(os.path.getmtime(_SEEN_PATH), _BKK)
+    except OSError:
+        return None
+
+
 def news_data_age_hours():
     """อายุ (ชั่วโมง) ของข้อมูลข่าวรอบล่าสุดที่ "เก็บครบ" — ดูจาก mtime ของ
     news_seen.json ซึ่งขยับทุกครั้งที่ poll สำเร็จและเขียน filings_log ครบทุกแถว
@@ -726,11 +891,8 @@ def news_data_age_hours():
 
     ใช้สองที่: สแกนโหมดข่าวแจ้งงบเช็คว่าข้อมูลสดพอไหม และ news poll
     คำนวณว่าต้องดึงย้อนกี่วันเพื่ออุดช่องที่ขาด — คืน None ถ้ายังไม่เคยดึงเลย"""
-    try:
-        mtime = os.path.getmtime(_SEEN_PATH)
-    except OSError:
-        return None
-    return (time.time() - mtime) / 3600
+    last = last_complete_fetch()
+    return None if last is None else (time.time() - last.timestamp()) / 3600
 
 
 POLL_MAX_DAYS_BACK = 7
@@ -745,12 +907,10 @@ def poll_days_back(now=None):
     1 = รอบแรกของวัน คลุมข่าวหลังรอบสุดท้ายของเมื่อวาน · มากกว่านั้น = อุดช่องที่บอทไม่ได้ดึง
     (ศุกร์→จันทร์ = 3) สูงสุด POLL_MAX_DAYS_BACK · ยังไม่เคยดึง = 1
     """
-    try:
-        mtime = os.path.getmtime(_SEEN_PATH)
-    except OSError:
+    last = last_complete_fetch()
+    if last is None:
         return 1
     now = now or datetime.datetime.now(_BKK)
-    last = datetime.datetime.fromtimestamp(mtime, _BKK)
     return max(0, min(POLL_MAX_DAYS_BACK, (now.date() - last.date()).days))
 
 
@@ -789,7 +949,7 @@ def check_new_earnings_news(max_age_hours: float = 14, days_back: int = 1):
             # ไม่แจ้ง (กันสแปมย้อนหลัง) แต่ตัวเลขงบต้องไม่หาย: เดิม continue ตรงนี้ทำให้ F45
             # ที่เก็บตกทีหลัง (ศุกร์ค่ำ→เช้าจันทร์ / หลังเครื่องปิดนาน / หลัง poll ล้มข้ามคืน)
             # ไม่เคยถูกอ่านเลย — ลูปไล่ใหม่→เก่า จึงเก็บฉบับแรกที่เจอ (= ใหม่สุด) ต่อหุ้น
-            if kind == "F45" and it["url"] and it["symbol"] not in late_f45:
+            if _is_f45_form(it["headline"]) and it["url"] and it["symbol"] not in late_f45:
                 late_f45[it["symbol"]] = it
             continue
         entry = by_symbol.setdefault(it["symbol"], {
@@ -803,7 +963,7 @@ def check_new_earnings_news(max_age_hours: float = 14, days_back: int = 1):
         entry["headlines"].append(it["headline"])
         # บางบริษัทยื่น F45 หลายฉบับพร้อมกัน (เช่นแก้ไขงวดเก่า + งวดล่าสุด)
         # ลูปไล่จากข่าวใหม่ → เก่า จึงเก็บเฉพาะฉบับแรกที่เจอ (= ใหม่สุด)
-        if kind == "F45" and "f45_url" not in entry:
+        if _is_f45_form(it["headline"]) and "f45_url" not in entry:
             entry["f45_url"] = it["url"]
             # ป้ายฉบับแก้ไข — หัวข่าว SET ต่อท้ายด้วย "(แก้ไข)" เสมอ
             # ต้องตั้งคู่กับ f45_url เพื่อให้ป้ายตรงกับฉบับที่ถูกอ่านจริง
@@ -833,7 +993,7 @@ def list_earnings_news(days_back: int = 1):
         })
         if kind not in entry["kinds"]:
             entry["kinds"].append(kind)
-        if kind == "F45" and "f45_url" not in entry:
+        if _is_f45_form(it["headline"]) and "f45_url" not in entry:
             entry["f45_url"] = it["url"]
             entry["f45_corrected"] = "(แก้ไข" in it["headline"]
         if it["datetime"] > entry["datetime"]:
@@ -844,12 +1004,29 @@ def list_earnings_news(days_back: int = 1):
 
 # ── อ่านย้อนหลังสำหรับ "สรุปงบเช้า" (ไม่ยิง Playwright เลย) ──────
 
+def _row_quarter(r, cumulative):
+    """(กำไรไตรมาสล่าสุด, ปีก่อน) ล้านบาท ของแถวใน earnings_results.csv — None = แยกไตรมาสไม่ได้"""
+    cur, prior = float(r["profit_mb"]), float(r["profit_prior_mb"])
+    if (r.get("period") or "").startswith("Q"):
+        return cur, prior
+    history = cumulative.get(r["symbol"], [])
+    for own in reversed(history):              # แถวเลขสะสมของฉบับเดียวกัน (เขียนคู่กันใน _log_f45_result)
+        if own["news_datetime"] == r["news_datetime"] and abs(own["cur"] / 1e6 - cur) < 0.01:
+            quarter = _last_quarter(history, own["end"], own["months"], own["cur"], own["prior"])
+            return (quarter[0] / 1e6, quarter[1] / 1e6) if quarter else None
+    return None
+
+
 def load_results_since(dt):
     """คืน list ของ dict จาก earnings_results.csv ที่ news_datetime >= dt
     (profit แปลงเป็น float, yoy_pct เป็น float หรือ None)
 
+    profit_mb/profit_prior_mb/yoy_pct = เลขบนแบบฟอร์ม (งบปี = ทั้งปี) · ตัดสิน/เรียงลำดับให้ใช้
+    quarter_mb (ไตรมาสล่าสุด, ปีก่อน), quarter_yoy และ strong แทน — quarter_mb เป็น None เมื่อแยกไตรมาสไม่ได้
+
     ไฟล์ไม่มี/อ่านพัง → คืนลิสต์ว่าง แถวเสียข้ามไปเงียบๆ ไม่ล้ม caller"""
     out = []
+    cumulative = _load_cumulative()
     try:
         with open(_RESULTS_PATH, encoding="utf-8-sig") as f:
             reader = csv.DictReader(f)
@@ -859,7 +1036,11 @@ def load_results_since(dt):
                         r["news_datetime"], "%Y-%m-%d %H:%M").replace(tzinfo=_BKK)
                     if news_dt < dt:
                         continue
-                    yoy = r.get("yoy_pct") or ""
+                    yoy = float(r["yoy_pct"]) if r.get("yoy_pct") else None
+                    quarter = _row_quarter(r, cumulative)
+                    growth = _growth_pct(*quarter) if quarter else None
+                    if yoy is not None and r["period"].startswith("Q"):
+                        growth = yoy          # คิดจากเลขเต็มไว้แล้ว — คิดใหม่จากล้านบาทที่ปัดเศษจะเพี้ยน
                     out.append({
                         "news_datetime": news_dt,
                         "symbol": r["symbol"],
@@ -867,14 +1048,56 @@ def load_results_since(dt):
                         "year": r.get("year") or "",
                         "profit_mb": float(r["profit_mb"]),
                         "profit_prior_mb": float(r["profit_prior_mb"]),
-                        "yoy_pct": float(yoy) if yoy else None,
+                        "yoy_pct": yoy,
                         "summary": r.get("summary") or "",
+                        "quarter_mb": quarter,
+                        "quarter_yoy": growth,
+                        "strong": _is_strong_quarter(quarter),
                     })
                 except (KeyError, ValueError, TypeError):
                     continue  # แถวเสีย (คอลัมน์ขาด/parse ไม่ได้) — ข้าม
     except Exception:
         return []
     return out
+
+
+FILING_BATCH_DAYS = 5        # เอกสารงบชุดเดียวกันห่างกันไม่เกินกี่วัน (MD&A/ฉบับแก้ไขมักตามมาวันถัดไป)
+
+
+@functools.lru_cache(maxsize=1)
+def _filing_times(path, mtime_ns, size):
+    """{หุ้น: [เวลายื่น]} จาก filings_log.csv — อ่านใหม่เมื่อไฟล์เปลี่ยน (สแกนถามหลายร้อยตัวต่อรอบ)"""
+    out = {}
+    with open(path, encoding="utf-8-sig", newline="") as f:
+        for r in csv.DictReader(f):
+            try:
+                when = datetime.datetime.strptime(r["news_datetime"], "%Y-%m-%d %H:%M").replace(tzinfo=_BKK)
+                out.setdefault(r["symbol"], []).append(when)
+            except (KeyError, ValueError, TypeError):
+                continue  # แถวเสีย — ข้าม
+    return out
+
+
+def results_filed_at(symbol, day):
+    """เวลาที่ตลาดรู้งบ = ข่าวแรกของชุดเอกสารงบที่มีข่าวในวัน day
+
+    วันงบที่จดไว้คือวันของข่าวล่าสุดในชุด: LHFG ส่ง F45 เย็น 20 ก.ค. 2026 แล้วส่ง MD&A ซ้ำเย็น 21 ก.ค.
+    → ต้องย้อนไปหาฉบับแรก · None = วันนั้นไม่มีข่าว (วันงบจาก Yahoo/ผู้ใช้พิมพ์เอง) หรืออ่านไฟล์ไม่ได้"""
+    try:
+        st = os.stat(_FILINGS_PATH)
+        times = _filing_times(_FILINGS_PATH, st.st_mtime_ns, st.st_size).get(symbol, [])
+    except (OSError, ValueError, csv.Error):
+        return None
+    first = None
+    for when in sorted(times, reverse=True):
+        if when.date() > day:
+            continue
+        if first is None and when.date() < day:
+            return None
+        if first is not None and (first.date() - when.date()).days > FILING_BATCH_DAYS:
+            break
+        first = when
+    return first
 
 
 def load_filings_since(dt):
@@ -951,7 +1174,7 @@ def backfill_f45(since, until=None, *, log_fn=print):
         picks = {}                          # หุ้น → ข่าว F45 ใหม่สุดของวันนั้น (news เรียงใหม่→เก่า)
         for it in news:
             if (it["symbol"] in want and it["symbol"] not in picks and it["url"]
-                    and classify_earnings_news(it["headline"]) == "F45"):
+                    and _is_f45_form(it["headline"])):
                 picks[it["symbol"]] = it
         log_fn(f"{day}: ขาด {len(want)} · เจอ F45 ในรายการข่าว {len(picks)}")
         syms = sorted(picks)
@@ -968,7 +1191,7 @@ def backfill_f45(since, until=None, *, log_fn=print):
                 if not text:
                     rep["no_page"].append(sym)
                     continue
-                parsed = parse_f45(text)
+                parsed = _read_f45(sym, text, it["datetime"])
                 if not parsed:
                     rep["unparsed"].append(sym)
                     done.add(sym)

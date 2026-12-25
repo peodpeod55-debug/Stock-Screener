@@ -131,4 +131,4 @@ python backtest.py            # backtest ระบบคะแนนกับข
 ไฟล์เหล่านี้เป็นความลับหรือข้อมูลเฉพาะเครื่อง — สร้างเองตอนรัน ไม่ถูก commit:
 `.env`, `chat_ids.json`, `watchlist.json`, `watch_state.json`, `news_seen.json`,
 `last_alive.json`, `digest_state.json`, `scan_log.csv`, `lookup_log.csv`,
-`earnings_results.csv`, `filings_log.csv`, `backtest_results.csv`, `bot_log.txt`, `.yf_cache/`
+`earnings_results.csv`, `f45_cumulative.csv`, `filings_log.csv`, `backtest_results.csv`, `bot_log.txt`, `.yf_cache/`

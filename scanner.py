@@ -145,6 +145,8 @@ def _parquet_prefilter(candidates):
     if not DASHBOARD_TH_CACHE:
         return sorted(candidates), dropped
     import pandas as pd
+    import set_news  # import ในฟังก์ชัน: set_news เอง import scanner (กันวนซ้ำ)
+    today = stock_core.today_bkk()
     for sym, filed in sorted(candidates.items()):
         fp = os.path.join(DASHBOARD_TH_CACHE, f"{sym}.parquet")
         if not os.path.exists(fp):
@@ -156,18 +158,17 @@ def _parquet_prefilter(candidates):
             kept.append(sym)
             continue
         dates = [ts.date() for ts in df.index]
-        # วันตอบรับจริงคือ 1 ใน 2 วันซื้อขายแรกตั้งแต่วันแจ้งงบ (ดู
-        # stock_core._earnings_day_reaction) — ตัดได้เฉพาะเมื่อ parquet
-        # ครอบทั้ง 2 วันนั้นแล้ว ข้อมูลยังมาไม่ครบ = ห้ามตัดสิน
-        post = [i for i, d in enumerate(dates) if d >= filed]
-        if len(post) < 2:
+        closes, vols = df["close"], df["volume"]
+        # แท่งที่ใช้ตัดสินวันตอบรับ (กติกาเดียวกับขั้นยืนยัน) ยังมาไม่ครบ
+        # หรือเป็นแท่งของวันนี้ที่อาจยังไม่ปิด = ห้ามตัดสิน
+        bars, needed = stock_core.reaction_bars(dates, vols, filed, set_news.results_filed_at(sym, filed))
+        if len(bars) < needed or dates[bars[-1]] >= today:
             kept.append(sym)
             continue
-        start = post[0]
+        start = bars[0]
         if start < 21:  # ประวัติก่อนวันงบไม่พอคำนวณวอลุ่มเฉลี่ย 20 วัน
             kept.append(sym)
             continue
-        closes, vols = df["close"], df["volume"]
         ok = False
         for i in range(start, len(df)):
             prev_close = closes.iloc[i - 1]

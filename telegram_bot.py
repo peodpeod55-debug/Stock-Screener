@@ -215,6 +215,8 @@ def build_message(ticker_input: str) -> str:
                 if r["vol_ratio"] is not None:
                     line += f" (วอลุ่ม {r['vol_ratio']:.1f}x{volume_flag(r['vol_ratio'])})"
                 lines.append(line)
+            elif d["awaiting_reaction"] and d["days_since_earnings"] <= scanner.MAX_DAYS_SINCE:
+                lines.append("• วันตอบรับงบ : รอวันซื้อขายแรกหลังแจ้งงบ")
         if d["next_earnings"]:
             lines.append(
                 f"• งบรอบถัดไป : {d['next_earnings']:%d/%m/%Y} "
@@ -441,8 +443,9 @@ async def startup_catchup_job(context: ContextTypes.DEFAULT_TYPE):
         return
     log.info("catch-up: fetching %d days of news after downtime", days)
     try:
-        hits = await asyncio.to_thread(
-            set_news.check_new_earnings_news, 14, days)
+        async with _news_poll_lock:
+            hits = await asyncio.to_thread(
+                set_news.check_new_earnings_news, 14, days)
     except Exception:
         log.exception("startup catch-up failed")
         return
@@ -562,6 +565,8 @@ _NEWS_BACKOFF_MAX = 60       # ล้ม ≥7 รอบ — เพดาน
 _news_next_try = None        # เวลาที่อนุญาตให้ poll รอบถัดไป (None = ไม่ติด backoff)
 _news_last_error = None      # (เวลา, สาเหตุสั้น ๆ) ของรอบที่ล้มล่าสุด — โชว์ในคำสั่ง "สถานะ"
 _news_recovery_sent = False  # แจ้ง ✅ ของการล่มรอบนี้ไปแล้ว (กันยิงซ้ำตอนล้างธงบนดิสก์ไม่ได้)
+# ดึงข่าวทีละรอบ: เก็บตกตอนเปิดบอท · เฝ้าข่าวทุก 10 นาที · ก่อนส่งสรุปงบเช้า/ยืนยันรอบเช้า (_ensure_morning_news)
+_news_poll_lock = asyncio.Lock()
 
 
 def _news_backoff_minutes(fail_count: int) -> int:
@@ -601,6 +606,9 @@ async def _broadcast(bot, chat_ids, text: str):
 JOB_MAX_TRIES = 3               # ล้มครบเท่านี้ต่อวัน = หยุดลอง (กันสแปม/เผา Yahoo)
 CATCHUP_INTERVAL = 30 * 60      # วินาที — catchup_job วนเก็บ job ที่พลาด/ล้ม
 CATCHUP_FIRST = 600             # รอบแรกหลัง startup burst (startup_scan_job วินาที 450) จบก่อน
+# งานชุดเปิดบอท (run_once) สายเท่าไหร่ก็ยังรัน: เวลานัดนับจากตอนลงงาน แต่เช้าที่เครื่องเพิ่งบูต ต่อ Telegram อยู่
+# 22–40 วิกว่าตัวตั้งเวลาจะเริ่ม — ค่าเริ่มต้นของ APScheduler ทิ้งงานที่สายเกิน 1 วิโดยไม่ลองใหม่ (5 เช้าใน ธ.ค. 2026)
+BOOT_JOB = {"misfire_grace_time": None}
 _fail_counts = {}               # (job, วัน ISO) → จำนวนครั้งที่ล้มวันนี้ (ใน memory — restart เริ่มนับใหม่)
 _done = {}                      # (job, วัน ISO) → True เมื่อ core จบโดยไม่ล้ม (ส่งแล้ว/ไม่มีอะไรส่ง) — catch-up ข้าม
 
@@ -638,8 +646,6 @@ async def _run_guarded(context: ContextTypes.DEFAULT_TYPE, name: str, label: str
 
 
 async def news_monitor_job(context: ContextTypes.DEFAULT_TYPE):
-    global _news_fail_count, _news_fail_alerted, _news_next_try, _news_last_error
-    global _news_recovery_sent
     now = datetime.datetime.now(ZoneInfo("Asia/Bangkok"))
     if now.weekday() >= 5 or _is_market_holiday(now.date()):
         return
@@ -652,6 +658,15 @@ async def news_monitor_job(context: ContextTypes.DEFAULT_TYPE):
     chat_ids = _load_chat_ids()
     if not chat_ids:
         return
+    async with _news_poll_lock:
+        await _poll_news_once(context, chat_ids)
+
+
+async def _poll_news_once(context: ContextTypes.DEFAULT_TYPE, chat_ids):
+    """ดึงข่าว SET หนึ่งรอบ + แจ้ง 📢 ข่าวใหม่ / ⚠️ ล่ม / ✅ กลับมา — ผู้เรียกถือ _news_poll_lock อยู่"""
+    global _news_fail_count, _news_fail_alerted, _news_next_try, _news_last_error
+    global _news_recovery_sent
+    now = datetime.datetime.now(ZoneInfo("Asia/Bangkok"))
     # อุดช่องที่ขาด: ถ้าดึงไม่สำเร็จมานาน (เว็บล่ม/เน็ตหลุดข้ามวัน) ให้ดึง
     # ย้อนคลุมช่วงที่หายไปด้วย ไม่ใช่แค่วันเดียว — สแกนโหมดข่าวแจ้งงบ
     # พึ่งความครบของ filings_log.csv จึงห้ามมีรูช่วงที่บอทเปิดอยู่
@@ -727,6 +742,51 @@ async def news_monitor_job(context: ContextTypes.DEFAULT_TYPE):
             log.exception("send news alert failed (chat %s)", cid)
 
 
+# ── รายงานเช้าต้องมีข่าวเช้านี้ก่อนส่ง ─────────────────────────
+# เปิดเครื่องหลัง 09:45 = เลยช่วงเฝ้าข่าวเช้า ไม่มีใครดึงข่าวเช้านั้นจนถึง 17:00 — สรุปงบเช้า 10:50 ของ
+# 22 ธ.ค. 2026 ส่งออกไปโดยไม่มีบริษัทที่แจ้งงบเช้านั้น
+
+MORNING_NEWS_WAIT_S = 360    # รอรอบดึงข่าวนานสุด (วินาที) — เว็บค้างต้องไม่พารายงานเช้าหายไปด้วย
+_news_tasks = set()          # อ้างถึงรอบดึงที่เลิกรอแล้วแต่ยังทำอยู่ ไว้จนจบ (asyncio เก็บแค่ weak ref)
+
+
+def _has_morning_news(now: datetime.datetime) -> bool:
+    """ดึงข่าวครบหลังเวลา now แล้วหรือยัง — สายกว่าช่วงเฝ้าข่าวเช้า นับรอบท้ายของช่วง
+    (ถึง 09:45 ทุก 10 นาที = ไม่เก่ากว่า 09:35)"""
+    last = set_news.last_complete_fetch()
+    last_round = datetime.datetime.combine(now.date(), datetime.time(9, 35), tzinfo=now.tzinfo)
+    return last is not None and last >= min(now, last_round)
+
+
+async def _ensure_morning_news(context: ContextTypes.DEFAULT_TYPE, now: datetime.datetime, chat_ids) -> str:
+    """ดึงข่าวให้ทันก่อนส่งรายงานเช้า — คืน "" หรือข้อความว่าข้อมูลมีถึงแค่ไหนเมื่อดึงไม่สำเร็จ"""
+    async def poll():
+        # ถือคิวก่อนเช็คเสมอ: รอบที่กำลังดึงจดเวลา "ครบ" ก่อนอ่านเลข F45 เสร็จ
+        async with _news_poll_lock:
+            if not _has_morning_news(now):
+                await _poll_news_once(context, chat_ids)
+
+    task = asyncio.create_task(poll())
+    _news_tasks.add(task)
+    task.add_done_callback(_news_tasks.discard)
+    try:
+        # shield: เลิกรอแล้วรอบนั้นยังทำต่อจนจบ — ข่าวที่ถูกจดว่าเห็นแล้วต้องได้แจ้ง 📢
+        await asyncio.wait_for(asyncio.shield(task), MORNING_NEWS_WAIT_S)
+    except Exception:
+        log.exception("ดึงข่าวก่อนส่งรายงานเช้าไม่จบ")
+    if _has_morning_news(now):
+        return ""
+    last = set_news.last_complete_fetch()
+    return ("ดึงข่าวเช้านี้จาก SET ไม่สำเร็จ"
+            + (f" — ข้อมูลถึง {last:%d/%m %H:%M} น." if last else ""))
+
+
+def _warn_under_title(text: str, warning: str) -> str:
+    """แทรกคำเตือนใต้บรรทัดหัวเรื่อง (ท้ายข้อความยาวอาจถูกตัดไปอยู่คนละข้อความ)"""
+    title, _, body = text.partition("\n")
+    return f"{title}\n⚠️ {warning}\n{body}" if warning else text
+
+
 def build_earnings_news_summary() -> str:
     """คำสั่ง "ข่าวงบ": ใครแจ้งผลประกอบการแล้วบ้างใน 2 วันล่าสุด"""
     rows = set_news.list_earnings_news(days_back=2)
@@ -747,8 +807,8 @@ def build_earnings_news_summary() -> str:
 
 
 # ── สรุปงบเช้า: รวบหุ้นแจ้งงบตั้งแต่เย็นวาน+เช้านี้เป็นข้อความเดียว ──
-# ไม่ยิง Playwright เพิ่ม — อ่านจาก earnings_results.csv/filings_log.csv
-# ที่ job poll ข่าว (news_monitor_job) สะสมไว้แล้วเท่านั้น
+# อ่านจาก earnings_results.csv/filings_log.csv ที่การดึงข่าวสะสมไว้ — ตัวส่งอัตโนมัติดึงข่าวเช้านี้ให้ครบก่อน
+# (_ensure_morning_news) ส่วนคำสั่ง "สรุปงบ" อ่านเท่าที่มี
 
 _DIGEST_STATE_PATH = os.path.join(_BASE_DIR, "digest_state.json")
 _THAI_WEEKDAY = ["จ", "อ", "พ", "พฤ", "ศ", "ส", "อา"]
@@ -782,6 +842,15 @@ def _digest_window_start(now: datetime.datetime) -> datetime.datetime:
     return datetime.datetime.combine(day, datetime.time(9, 0), tzinfo=now.tzinfo)
 
 
+def _strong_first_key(r):
+    """ลำดับหุ้นงบโตแรงในสรุปเช้า/ยืนยันรอบเช้า: พลิกเป็นกำไรอยู่บนสุด (กำไรมาก→น้อย) ที่เหลือ %YoY มาก→น้อย
+    ใช้เลขไตรมาสล่าสุด — แถวงบปี profit_mb/yoy_pct เป็นเลขทั้งปี"""
+    cur, prior = r["quarter_mb"]
+    if prior <= 0:
+        return (0, -cur)
+    return (1, -r["quarter_yoy"])
+
+
 def build_morning_digest(since_dt: datetime.datetime, now: datetime.datetime = None,
                           window_label: str = None) -> str:
     """ประกอบข้อความสรุปงบเช้า จากข้อมูลที่สะสมไว้แล้วเท่านั้น (ไม่ยิงเครือข่าย)
@@ -809,31 +878,16 @@ def build_morning_digest(since_dt: datetime.datetime, now: datetime.datetime = N
 
     strong_in, strong_out, weak = [], [], []
     for sym, r in latest_result.items():
-        parsed = {
-            "profit_cur": r["profit_mb"] * 1e6,
-            "profit_prior": r["profit_prior_mb"] * 1e6,
-        }
-        strong = set_news.f45_is_strong(parsed)
-        bucket = None
-        if strong:
-            bucket = strong_in if (sym in watch or sym in uni) else strong_out
-        else:
+        if not r["strong"]:
             weak.append(r)
-            continue
-        bucket.append(r)
+        elif sym in watch or sym in uni:
+            strong_in.append(r)
+        else:
+            strong_out.append(r)
 
-    def sort_key(r):
-        # พลิกเป็นกำไรอยู่บนสุด (profit_prior_mb <= 0) เรียง profit_mb มาก→น้อย
-        # ที่เหลือเรียง yoy_pct มาก→น้อย
-        flipped = r["profit_prior_mb"] <= 0
-        return (0 if flipped else 1,
-                -r["profit_mb"] if flipped else 0,
-                -(r["yoy_pct"] if r["yoy_pct"] is not None else float("-inf")))
-
-    strong_in.sort(key=sort_key)
-    strong_out.sort(key=sort_key)
-    weak.sort(key=lambda r: (r["yoy_pct"] is None,
-                              -(r["yoy_pct"] if r["yoy_pct"] is not None else 0)))
+    strong_in.sort(key=_strong_first_key)
+    strong_out.sort(key=_strong_first_key)
+    weak.sort(key=lambda r: (r["quarter_yoy"] is None, -(r["quarter_yoy"] or 0)))
 
     # 📄 filings ที่ยังไม่มีตัวเลข (อยู่ใน filings_log แต่ไม่อยู่ใน results ของช่วงนี้)
     numberless = sorted(sym for sym in filings if sym not in latest_result)
@@ -914,11 +968,15 @@ async def _run_morning_digest(context: ContextTypes.DEFAULT_TYPE, label: str):
         return
     _digest_in_flight = True
     try:
+        no_news = await _ensure_morning_news(context, now, chat_ids)
         since_dt = _digest_window_start(now)
         # build ล้ม → ปล่อย exception ถึง _run_guarded (นับครั้ง + แจ้งผู้ใช้) ไม่กลืนเงียบอีกต่อไป
         text, hot = await asyncio.to_thread(build_morning_digest, since_dt, now)
         if not text:
+            if no_news:      # ไม่รู้ว่าเช้านี้มีใครแจ้งงบไหม ≠ ไม่มี — ให้ catch-up ลองใหม่
+                raise RuntimeError(no_news)
             return
+        text = _warn_under_title(text, no_news)
         buttons = _watch_buttons(hot)
         sent_any, errors = False, []
         for cid in chat_ids:
@@ -951,7 +1009,7 @@ async def morning_digest_job(context: ContextTypes.DEFAULT_TYPE):
 
 
 async def startup_digest_job(context: ContextTypes.DEFAULT_TYPE):
-    """ตอนเปิดบอท (หน่วง 300 วิ ให้ startup catch-up + news poll รอบแรกจบก่อน):
+    """ตอนเปิดบอท (หน่วง 300 วิ — ข่าวเช้านี้ยังไม่เข้าตัวส่งดึงให้เอง ดู _ensure_morning_news):
     ถ้าวันนี้ยังไม่ได้ส่งสรุปงบเช้า เลยเวลา job 08:55 แล้ว และยังไม่สายเกิน 16:30 → ส่งเลย
     (รองรับกรณีผู้ใช้เปิดคอมสาย ~09:30 เกินเวลา job 08:55 ไปแล้ว)
 
@@ -994,21 +1052,12 @@ def build_morning_confirm(now: datetime.datetime = None):
         cur = latest.get(r["symbol"])
         if cur is None or r["news_datetime"] > cur["news_datetime"]:
             latest[r["symbol"]] = r
-    strong = [r for r in latest.values() if set_news.f45_is_strong({
-        "profit_cur": r["profit_mb"] * 1e6,
-        "profit_prior": r["profit_prior_mb"] * 1e6,
-    })]
+    strong = [r for r in latest.values() if r["strong"]]
     if not strong:
         return "", []
 
-    # เรียงพลิกกำไรก่อน ตามด้วย %YoY (ลำดับเดียวกับสรุปงบเช้า) — เกินเพดานตัดท้าย
-    def sort_key(r):
-        flipped = r["profit_prior_mb"] <= 0
-        return (0 if flipped else 1,
-                -r["profit_mb"] if flipped else 0,
-                -(r["yoy_pct"] if r["yoy_pct"] is not None else float("-inf")))
-
-    strong.sort(key=sort_key)
+    # ลำดับเดียวกับสรุปงบเช้า — เกินเพดานตัดท้าย
+    strong.sort(key=_strong_first_key)
     dropped = max(0, len(strong) - CONFIRM_MAX_SYMBOLS)
     strong = strong[:CONFIRM_MAX_SYMBOLS]
 
@@ -1095,10 +1144,14 @@ async def _run_morning_confirm(context: ContextTypes.DEFAULT_TYPE, label: str):
         return
     _confirm_in_flight = True
     try:
+        no_news = await _ensure_morning_news(context, now, chat_ids)
         # build ล้ม → ปล่อย exception ถึง _run_guarded
         text, hot = await asyncio.to_thread(build_morning_confirm, now)
         if not text:
+            if no_news:
+                raise RuntimeError(no_news)
             return
+        text = _warn_under_title(text, no_news)
         buttons = _watch_buttons(hot)
         sent_any, errors = False, []
         for cid in chat_ids:
@@ -2828,25 +2881,25 @@ def main():
     )
     # จดเวลาว่ายังทำงานทุก 5 นาที + เก็บตกข่าวช่วงที่ปิดไป (ครั้งเดียวตอนเปิด)
     app.job_queue.run_repeating(alive_job, interval=300, first=10)
-    app.job_queue.run_once(startup_catchup_job, when=20)
+    app.job_queue.run_once(startup_catchup_job, when=20, job_kwargs=BOOT_JOB)
     # heartbeat ✅ ตอนเปิดบอท (เครื่องบูต ~09:30 เลย job 08:30 เสมอ —
     # กันซ้ำรายวันด้วย key alive_last_sent ใน digest_state)
-    app.job_queue.run_once(startup_heartbeat_job, when=25)
+    app.job_queue.run_once(startup_heartbeat_job, when=25, job_kwargs=BOOT_JOB)
     # startup digest หน่วง 300 วิ ให้ catch-up (วินาที 20) + news poll รอบแรก
-    # (วินาที 120) ทำงานจบก่อน ข้อมูลเช้านี้จะได้อยู่ใน CSV แล้ว
-    app.job_queue.run_once(startup_digest_job, when=300)
+    # (วินาที 120) ทำงานก่อน — ยังไม่จบ/อยู่นอกช่วงเฝ้าข่าว ตัวส่งรอหรือดึงเองก่อนส่ง
+    app.job_queue.run_once(startup_digest_job, when=300, job_kwargs=BOOT_JOB)
     # ยืนยันรอบเช้าตามหลัง digest (เผื่อเปิดคอมหลัง 10:30 — เงื่อนไขเวลาอยู่ใน job)
-    app.job_queue.run_once(startup_confirm_job, when=330)
+    app.job_queue.run_once(startup_confirm_job, when=330, job_kwargs=BOOT_JOB)
     # เตือนวันงบตามหลังอีกขั้น (เผื่อเปิดคอมหลัง 08:45 — ยิง Yahoo ทีละตัวในลิสต์
     # จึงให้ job อื่นที่รีบกว่าไปก่อน)
-    app.job_queue.run_once(startup_reminder_job, when=360)
+    app.job_queue.run_once(startup_reminder_job, when=360, job_kwargs=BOOT_JOB)
     # ไม้เปิดชดเชยตอนเปิดคอมค่ำ (เงื่อนไขหลัง 17:45 อยู่ใน job)
-    app.job_queue.run_once(startup_openpos_job, when=390)
+    app.job_queue.run_once(startup_openpos_job, when=390, job_kwargs=BOOT_JOB)
     # ปฏิทินงบชดเชย — อ่านจากคลังในเครื่อง ไม่ยิงเครือข่าย วางท้ายสุดพอ
-    app.job_queue.run_once(startup_calendar_job, when=420)
+    app.job_queue.run_once(startup_calendar_job, when=420, job_kwargs=BOOT_JOB)
     # สแกนชดเชยตอนเปิดคอมค่ำเลย 17:30 (หนักสุด — ยิง Yahoo หลายสิบตัว
     # จึงวางท้ายสุด เงื่อนไขเวลา+กันซ้ำรายวันอยู่ใน job)
-    app.job_queue.run_once(startup_scan_job, when=450)
+    app.job_queue.run_once(startup_scan_job, when=450, job_kwargs=BOOT_JOB)
     # catch-up ทุก 30 นาที: เก็บ job รายวันที่พลาด (เครื่องหลับ) หรือล้ม (_run_guarded นับไว้) —
     # รอบแรกหลัง startup burst ด้านบนจบ
     app.job_queue.run_repeating(catchup_job, interval=CATCHUP_INTERVAL, first=CATCHUP_FIRST)

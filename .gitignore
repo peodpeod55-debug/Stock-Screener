@@ -15,6 +15,7 @@ watchlist.json
 watch_state.json
 news_seen.json
 earnings_results.csv
+f45_cumulative.csv
 backtest_results.csv
 last_alive.json
 filings_log.csv
